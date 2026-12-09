@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { EXTENSION_COMMAND, X_TOOL_NAMES } from "../src/constants.js";
 import socialResearch, { SKILLS_DIR } from "../src/index.js";
@@ -59,17 +59,20 @@ void test("extension registers 9 X tools, no echo/label state, and help/status c
   assert.equal(h.handlers.has("session_tree"), false);
 });
 
+function preserveProviderKeys(t: TestContext) {
+  for (const name of ["RAPIDAPI_KEY", "TWEETAPI_KEY"]) {
+    const previous = process.env[name];
+    t.after(() => {
+      if (previous === undefined) delete process.env[name];
+      else process.env[name] = previous;
+    });
+  }
+}
+
 void test("loads with no credential; status never prints the key", async (t) => {
-  const previous = process.env.RAPIDAPI_KEY;
-  const previousTweetApi = process.env.TWEETAPI_KEY;
+  preserveProviderKeys(t);
   process.env.RAPIDAPI_KEY = "";
   process.env.TWEETAPI_KEY = "";
-  t.after(() => {
-    if (previous === undefined) delete process.env.RAPIDAPI_KEY;
-    else process.env.RAPIDAPI_KEY = previous;
-    if (previousTweetApi === undefined) delete process.env.TWEETAPI_KEY;
-    else process.env.TWEETAPI_KEY = previousTweetApi;
-  });
   const h = createHarness();
   const ctx = createContext();
   await h.commands.get(EXTENSION_COMMAND)?.handler("status", ctx);
@@ -84,14 +87,8 @@ void test("loads with no credential; status never prints the key", async (t) => 
 });
 
 void test("TweetAPI key is lazy, rotates, and can be removed without reload", async (t) => {
-  for (const name of ["RAPIDAPI_KEY", "TWEETAPI_KEY"]) {
-    const previous = process.env[name];
-    t.after(() => {
-      if (previous === undefined) delete process.env[name];
-      else process.env[name] = previous;
-    });
-  }
-  process.env.RAPIDAPI_KEY = "primary";
+  preserveProviderKeys(t);
+  process.env.RAPIDAPI_KEY = "fixture";
   delete process.env.TWEETAPI_KEY;
   const keys: string[] = [];
   const fetcher = t.mock.method(globalThis, "fetch", async (input: unknown, init?: RequestInit) => {

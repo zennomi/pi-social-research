@@ -4,7 +4,7 @@ import { buildHelpText, parseSubcommand } from "./commands.js";
 import { EXTENSION_COMMAND } from "./constants.js";
 import { createXClient } from "./x/client.js";
 import { registerXTools } from "./x/tools.js";
-import { createTweetApiClient } from "./x/tweetapi.js";
+import { createTweetApiClient, TWEETAPI_PRIMARY_TIMEOUT_MS } from "./x/tweetapi.js";
 
 /** Absolute path of the bundled skills directory, also discovered with bare pi -e loading. */
 export const SKILLS_DIR = fileURLToPath(new URL("../skills", import.meta.url));
@@ -22,16 +22,15 @@ function clientForCurrentKey<T>(
 }
 
 export default function socialResearch(pi: ExtensionAPI): void {
-  const primaryKey = () => process.env.RAPIDAPI_KEY;
+  const rapidApiKey = () => process.env.RAPIDAPI_KEY;
   const tweetApiKey = () => process.env.TWEETAPI_KEY?.trim();
-  const getClient = clientForCurrentKey(primaryKey, (apiKey) => createXClient({ apiKey }));
-  // Shorter deadline: a TweetAPI failure still leaves time for the twitter283 fallback.
+  const getClient = clientForCurrentKey(rapidApiKey, (apiKey) => createXClient({ apiKey }));
   const getTweetApi = clientForCurrentKey(tweetApiKey, (apiKey) =>
-    apiKey ? createTweetApiClient({ apiKey, timeoutMs: 15_000 }) : undefined
+    apiKey ? createTweetApiClient({ apiKey, timeoutMs: TWEETAPI_PRIMARY_TIMEOUT_MS }) : undefined
   );
 
   function status(): string {
-    const key = primaryKey()?.trim() ? "set" : "missing";
+    const key = rapidApiKey()?.trim() ? "set" : "missing";
     const remaining = getClient().rateLimit.remaining;
     const tweetApi = tweetApiKey() ? "set (primary top/latest search)" : "missing";
     return `RAPIDAPI_KEY: ${key}\nTWEETAPI_KEY: ${tweetApi}\nRate limit remaining (twitter283): ${remaining ?? "unknown (no request yet)"}`;

@@ -8,7 +8,7 @@ import { Check } from "typebox/value";
 import { X_TOOL_NAMES } from "../src/constants.js";
 import { type Query, XApiError, type XClient } from "../src/x/client.js";
 import { formatXResult, registerXTools } from "../src/x/tools.js";
-import { type TweetApiClient, TweetApiError } from "../src/x/tweetapi.js";
+import { createTweetApiClient, type TweetApiClient, TweetApiError } from "../src/x/tweetapi.js";
 import { fixture } from "./fixtures/x/load.js";
 
 interface Tool {
@@ -43,11 +43,7 @@ const mapping: Record<string, string> = {
   "/CommunityMembers": "commmembers",
   "/Trends": "trends",
 };
-function harness(
-  overrides: Record<string, unknown> = {},
-  fallback?: TweetApiClient,
-  clientOverride?: XClient
-) {
+function harness(overrides: Record<string, unknown> = {}, tweetApi?: TweetApiClient) {
   const tools = new Map<string, Tool>();
   const calls: { endpoint: string; query: Query; signal: AbortSignal | undefined }[] = [];
   const client: XClient = {
@@ -67,8 +63,8 @@ function harness(
     {
       registerTool: (tool: { name: string }) => tools.set(tool.name, tool as unknown as Tool),
     } as unknown as ExtensionAPI,
-    () => clientOverride ?? client,
-    () => fallback
+    () => client,
+    () => tweetApi
   );
   const execute = async (name: string, params: unknown, signal?: AbortSignal) => {
     const tool = tools.get(name);
@@ -85,7 +81,7 @@ function harness(
     if (result.structuredContent.provider === "tweetapi") {
       assert.equal(result.details.provider, "tweetapi");
       assert.equal(result.details.rate_limit_remaining, undefined);
-    } else if (!clientOverride) assert.equal(result.details.rate_limit_remaining, 42);
+    } else assert.equal(result.details.rate_limit_remaining, 42);
     return result.structuredContent;
   };
   const runError = async (name: string, params: unknown, code: string, field = "cursor") => {
@@ -313,9 +309,14 @@ void test("TweetAPI failures fall back to twitter283 with actionable, redacted e
       !error.message.includes("private-query")
   );
   // Input errors are not provider failures.
-  const invalidQuery = new TweetApiError("query must be 1–512 characters", false);
-  const noFallback = harness({}, failingWith(invalidQuery));
-  await assert.rejects(noFallback.run("x_search", { query: "ai" }), (e) => e === invalidQuery);
+  const noFallback = harness(
+    {},
+    createTweetApiClient({
+      apiKey: "fixture",
+      fetch: async () => Response.json(fixture("tweetapi-search-latest")),
+    })
+  );
+  await assert.rejects(noFallback.run("x_search", { query: "a".repeat(513) }), /1–512/);
   assert.equal(noFallback.calls.length, 0);
   // TweetAPI cursors never switch providers.
   const cursorFailure = new TweetApiError("TweetAPI search HTTP 500.");

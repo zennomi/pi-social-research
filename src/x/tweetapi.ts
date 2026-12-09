@@ -18,6 +18,8 @@ import { requestDeadline, retryAfterSeconds, waitForRetry } from "./request.js";
 export const TWEETAPI_SEARCH_URL = "https://api.tweetapi.com/tw-v2/search";
 export const TWEETAPI_SETUP_HINT =
   "Set TWEETAPI_KEY to use TweetAPI as the primary top/latest search provider.";
+// Leave time for twitter283 when TweetAPI is the first search provider.
+export const TWEETAPI_PRIMARY_TIMEOUT_MS = 15_000;
 export const TWEETAPI_SEARCH_ENDPOINT = `TweetAPI ${new URL(TWEETAPI_SEARCH_URL).pathname}`;
 
 export interface TweetApiPage {

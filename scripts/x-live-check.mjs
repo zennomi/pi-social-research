@@ -2,7 +2,11 @@
 import assert from "node:assert/strict";
 import { createXClient } from "../src/x/client.ts";
 import { registerXTools } from "../src/x/tools.ts";
-import { createTweetApiClient, TweetApiError } from "../src/x/tweetapi.ts";
+import {
+  createTweetApiClient,
+  TWEETAPI_PRIMARY_TIMEOUT_MS,
+  TweetApiError,
+} from "../src/x/tweetapi.ts";
 
 const hasRapidApi = Boolean(process.env.RAPIDAPI_KEY?.trim());
 if (!hasRapidApi && !process.env.TWEETAPI_KEY?.trim())
@@ -21,7 +25,7 @@ const tracked = {
 const tweetApi = process.env.TWEETAPI_KEY?.trim()
   ? createTweetApiClient({
       apiKey: process.env.TWEETAPI_KEY,
-      timeoutMs: 15_000,
+      timeoutMs: TWEETAPI_PRIMARY_TIMEOUT_MS,
       async fetch(input, init) {
         const response = await fetch(input, init);
         if (response.ok) rawBytes += (await response.clone().arrayBuffer()).byteLength;
@@ -29,16 +33,16 @@ const tweetApi = process.env.TWEETAPI_KEY?.trim()
       },
     })
   : undefined;
-function toolsFor(primary, search = tweetApi) {
+function toolsFor(search) {
   const tools = new Map();
   registerXTools(
     { registerTool: (tool) => tools.set(tool.name, tool) },
-    () => primary,
+    () => tracked,
     () => search
   );
   return tools;
 }
-const tools = toolsFor(tracked);
+const tools = toolsFor(tweetApi);
 const cases = [
   ["x_search", { query: "claude", type: "people", count: 10 }],
   ["x_get_tweet", { tweet: "1768778186186195177" }],
@@ -108,7 +112,7 @@ if (tweetApi) {
   }
   if (hasRapidApi) {
     console.log("twitter283 live fallback check (simulated TweetAPI outage):");
-    const outage = toolsFor(tracked, {
+    const outage = toolsFor({
       async search() {
         throw new TweetApiError("Simulated TweetAPI HTTP 503.");
       },
@@ -117,7 +121,7 @@ if (tweetApi) {
   }
 } else {
   console.log("TweetAPI live checks skipped: TWEETAPI_KEY not set; searching twitter283 directly.");
-  if (hasRapidApi) await check("x_search", { ...searchCase, type: "latest" });
+  await check("x_search", { ...searchCase, type: "latest" });
 }
 console.log(
   `${checks - failures}/${checks} live checks passed; twitter283 remaining=${client.rateLimit.remaining ?? "unknown"}`
