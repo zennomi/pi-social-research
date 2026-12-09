@@ -62,9 +62,9 @@ export async function formatXResult(data: object, details: object) {
 export function registerXTools(
   pi: ExtensionAPI,
   getClient: () => XClient,
-  getSearchFallback?: () => TweetApiClient | undefined
+  getTweetApi?: () => TweetApiClient | undefined
 ): void {
-  const search = createSearch(getSearchFallback);
+  const search = createSearch(getTweetApi);
 
   function register<T extends TSchema>(
     name: string,
@@ -88,7 +88,8 @@ export function registerXTools(
       outputSchema,
       namespace: {
         name: "x",
-        description: "Read-only X (Twitter) research via RapidAPI; normalized, compact data.",
+        description:
+          "Read-only X (Twitter) research via RapidAPI and TweetAPI; normalized, compact data.",
       },
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
       async execute(_id, params, signal) {
@@ -134,7 +135,7 @@ export function registerXTools(
 
   register(
     "x_search",
-    "Search X posts, people, curated lists or communities. Returns a normalized page with next_cursor; never auto-paginates. Optional TweetAPI fallback for top/latest provider failures.",
+    "Search X posts, people, curated lists or communities. Returns a normalized page with next_cursor; never auto-paginates. top/latest use TweetAPI when TWEETAPI_KEY is set, with twitter283 fallback.",
     searchParameters,
     (p, get, _client, signal) => search(p, get, signal),
     [

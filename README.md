@@ -2,7 +2,7 @@
 
 Read-only social research for [Pi](https://pi.dev): native X (Twitter) tools via
 [RapidAPI Twitter](https://rapidapi.com/sociallab-sociallab-default/api/twitter283),
-with an optional [TweetAPI](https://tweetapi.com/docs/explore/search) search fallback,
+with [TweetAPI](https://tweetapi.com/docs/explore/search) as the preferred top/latest search provider,
 plus a bundled Reddit browser skill. Requires pi ≥ 1.0 and Node ≥ 22.19.
 
 ## Setup
@@ -17,7 +17,7 @@ Subscribe to `twitter283` on RapidAPI, then set your key **before starting pi**:
 
 ```bash
 export RAPIDAPI_KEY='your-key'
-export TWEETAPI_KEY='your-tweetapi-key' # optional, top/latest search fallback only
+export TWEETAPI_KEY='your-tweetapi-key' # recommended: primary top/latest search provider
 pi
 # Local development:
 pi -e ./src/index.ts
@@ -129,35 +129,40 @@ path to the complete **normalized** JSON in the system temp directory. Codemode
 receives the complete normalized object. Temporary files may contain public
 post data; remove them when no longer needed.
 
-### Search fallback and empty pages
+### Search providers, fallback and empty pages
 
-With `TWEETAPI_KEY` configured, only `top/latest` first-page search falls back
-from twitter283 to TweetAPI after network, 5xx, invalid JSON/upstream errors
-(still failing after one retry), a provider deadline, or 401/403/429. No fallback
-occurs on empty results, invalid inputs, caller cancellation, or other search
-types. Other X tools remain on twitter283 and still need `RAPIDAPI_KEY`.
+With `TWEETAPI_KEY` configured, first-page `top`/`latest` searches go **directly
+to TweetAPI**; twitter283 is not called when TweetAPI succeeds (including empty
+pages). Without `TWEETAPI_KEY`, twitter283 serves them as before, and failures
+carry a setup hint. `people`, `photos`, `videos`, `lists` and `communities`
+always use twitter283, as do all other X tools (they need `RAPIDAPI_KEY`).
 
-Transient primary failures and 429 start a 30-second cooldown per top/latest
-operation within this tool instance. First-page calls reuse the configured
-fallback during that interval; without one they remain errors. The next
-first-page call after expiry probes twitter283 again. Cursors stay with their
-provider even during cooldown. No failed or empty results are cached, and
-caller aborts do not mark the provider unhealthy.
+If TweetAPI fails (network error, deadline, invalid/unrecognized response, or any
+non-2xx status including 401/403/429 and quota/subscription errors), the same
+first page is fetched from twitter283. Such results carry
+`provider: "twitter283"` and a `notice` naming the TweetAPI failure. Query
+validation errors (TweetAPI accepts 1–512 characters) and caller cancellation do
+not fall back.
 
-Fallback results carry `provider: "tweetapi"` and a `notice`. TweetAPI accepts
-queries of 1–512 characters and uses its own page size (~20); `count` is ignored,
-not used to discard fetched posts. Each page costs one TweetAPI unit.
-Its `next_cursor` has an opaque `tweetapi:` prefix: pass the **whole string**
-back with the same query and type. Continuation goes directly to TweetAPI.
-A twitter283 cursor is never sent to TweetAPI; if that page fails, restart the
-search without a cursor (results may overlap). A first page with zero items
-keeps its cursor and adds a notice about incomplete coverage/degradation;
-zero results do not prove no matching posts exist.
+A TweetAPI failure starts a 30-second cooldown per top/latest operation within
+this tool instance. First-page calls go straight to twitter283 during that
+interval; the next first-page call after expiry probes TweetAPI again. No failed
+or empty results are cached, and caller aborts do not mark a provider unhealthy.
 
-When both providers fail, the error names both failures. Missing TweetAPI
-credentials produce a setup hint. TweetAPI quota/subscription errors require
-account action, not repeated requests. Without a fallback, use known post URLs
-with `x_get_tweet`, account timelines with `x_user_tweets`, or web search.
+TweetAPI uses its own page size (~20); `count` is ignored, not used to discard
+fetched posts. Each page costs one TweetAPI unit. Its `next_cursor` has an
+opaque `tweetapi:` prefix: pass the **whole string** back with the same query and
+type. Cursors stay with their provider, even during cooldown: a `tweetapi:`
+cursor is never sent to twitter283 (its failures are returned as errors), and a
+twitter283 cursor is never sent to TweetAPI; if a twitter283 page fails, restart
+the search without a cursor (results may overlap). A first page with zero items
+keeps its cursor and adds a notice about incomplete coverage/degradation; zero
+results do not prove no matching posts exist.
+
+When both providers fail, the error names both failures. TweetAPI
+quota/subscription errors require account action, not repeated requests. If both
+are unavailable, use known post URLs with `x_get_tweet`, account timelines with
+`x_user_tweets`, or web search.
 
 ### Quotas and limitations
 
@@ -167,7 +172,8 @@ avoids repeated lookups. Quote discussions require a focal tweet request plus a
 quotes page. twitter283 transient failures retry **once** after ~1 second of
 abortable jittered backoff; 4xx/429 do not retry. TweetAPI retries 503 once only
 when a numeric `Retry-After` is at most 5 seconds. Each provider call has a
-30-second deadline covering attempts, backoff and body reads, and supports
+deadline (30 s for twitter283, 15 s for TweetAPI so the fallback still has time)
+covering attempts, backoff and body reads, and supports
 cancellation. Retries/fallback may consume additional provider quota.
 
 HTTP 401/403 suggests an invalid key or missing subscription; 429 means rate
@@ -197,14 +203,14 @@ registered tools or shipped package files.
 Optional live check (consumes quota, uses the environment key):
 
 ```bash
-RAPIDAPI_KEY='your-key' node --import=tsx scripts/x-live-check.mjs
+RAPIDAPI_KEY='your-key' TWEETAPI_KEY='your-tweetapi-key' node --import=tsx scripts/x-live-check.mjs
 ```
 
 It invokes all nine tools plus a visibility-wrapper regression, reports
 raw/normalized/model-facing byte sizes, checks JSON output, and never prints
-keys or raw payloads. With `TWEETAPI_KEY` also set, it additionally exercises
-real Top/Latest fallback searches against a simulated primary outage and one
-continuation page when available. Failures are collected so one unavailable
+keys or raw payloads. With `TWEETAPI_KEY` also set, it checks that real
+Top/Latest searches are served by TweetAPI (plus one continuation page when
+available) and that a simulated TweetAPI outage falls back to twitter283. Failures are collected so one unavailable
 endpoint does not prevent the remaining checks; any failure makes the exit
 status nonzero. To inspect the research
 workflow interactively, ask pi to research a topic and check the sequence of

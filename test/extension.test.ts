@@ -61,14 +61,14 @@ void test("extension registers 9 X tools, no echo/label state, and help/status c
 
 void test("loads with no credential; status never prints the key", async (t) => {
   const previous = process.env.RAPIDAPI_KEY;
-  const previousFallback = process.env.TWEETAPI_KEY;
+  const previousTweetApi = process.env.TWEETAPI_KEY;
   process.env.RAPIDAPI_KEY = "";
   process.env.TWEETAPI_KEY = "";
   t.after(() => {
     if (previous === undefined) delete process.env.RAPIDAPI_KEY;
     else process.env.RAPIDAPI_KEY = previous;
-    if (previousFallback === undefined) delete process.env.TWEETAPI_KEY;
-    else process.env.TWEETAPI_KEY = previousFallback;
+    if (previousTweetApi === undefined) delete process.env.TWEETAPI_KEY;
+    else process.env.TWEETAPI_KEY = previousTweetApi;
   });
   const h = createHarness();
   const ctx = createContext();
@@ -76,14 +76,14 @@ void test("loads with no credential; status never prints the key", async (t) => 
   assert.match(ctx.notifications.at(-1) ?? "", /RAPIDAPI_KEY: missing/);
   assert.match(ctx.notifications.at(-1) ?? "", /TWEETAPI_KEY: missing/);
   process.env.RAPIDAPI_KEY = "do-not-leak";
-  process.env.TWEETAPI_KEY = "do-not-leak-fallback";
+  process.env.TWEETAPI_KEY = "do-not-leak-tweetapi";
   await h.commands.get(EXTENSION_COMMAND)?.handler("status", ctx);
   assert.match(ctx.notifications.at(-1) ?? "", /RAPIDAPI_KEY: set/);
-  assert.match(ctx.notifications.at(-1) ?? "", /TWEETAPI_KEY: set/);
+  assert.match(ctx.notifications.at(-1) ?? "", /TWEETAPI_KEY: set \(primary top\/latest search\)/);
   assert.ok(!ctx.notifications.join("\n").includes("do-not-leak"));
 });
 
-void test("fallback key is lazy, rotates, and can be removed without reload", async (t) => {
+void test("TweetAPI key is lazy, rotates, and can be removed without reload", async (t) => {
   for (const name of ["RAPIDAPI_KEY", "TWEETAPI_KEY"]) {
     const previous = process.env[name];
     t.after(() => {

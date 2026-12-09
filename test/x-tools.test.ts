@@ -6,10 +6,11 @@ import { type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { type TObject, type TSchema } from "typebox";
 import { Check } from "typebox/value";
 import { X_TOOL_NAMES } from "../src/constants.js";
-import { createXClient, type Query, XApiError, type XClient } from "../src/x/client.js";
+import { type Query, XApiError, type XClient } from "../src/x/client.js";
 import { formatXResult, registerXTools } from "../src/x/tools.js";
 import { type TweetApiClient, TweetApiError } from "../src/x/tweetapi.js";
 import { fixture } from "./fixtures/x/load.js";
+
 interface Tool {
   parameters: TSchema;
   outputSchema: TSchema;
@@ -217,78 +218,135 @@ void test("empty first search page warns without losing its opaque cursor", asyn
   assert.equal((await harness().run("x_search", { query: "ai" })).notice, undefined);
 });
 
-void test("search retries primary then falls back, and continuation stays on TweetAPI", async () => {
-  let primaryCalls = 0;
-  const fallbackCalls: unknown[][] = [];
-  const primary = createXClient({
-    apiKey: "key",
-    fetch: async () => {
-      primaryCalls++;
-      return new Response("", { status: 500 });
-    },
-  });
-  const controller = new AbortController();
-  const fallback: TweetApiClient = {
+void test("top/latest search uses TweetAPI directly and continuation stays on TweetAPI", async () => {
+  const tweetApiCalls: unknown[][] = [];
+  const tweetApi: TweetApiClient = {
     search: async (...args) => {
-      fallbackCalls.push(args);
+      tweetApiCalls.push(args);
       return {
         items: [{ id: "1", url: "https://x.com/sample/status/1", text: "test", metrics: {} }],
         next_cursor: "opaque+/=",
       };
     },
   };
-  const h = harness({}, fallback, primary);
+  const h = harness({}, tweetApi);
+  const controller = new AbortController();
   const first = await h.run(
     "x_search",
-    { query: "ai", type: "latest", count: 1 },
+    { query: " ai ", type: "latest", count: 1 },
     controller.signal
   );
-  assert.equal(primaryCalls, 2);
+  assert.equal(h.calls.length, 0, "twitter283 must not be called when TweetAPI succeeds");
   assert.equal(first.provider, "tweetapi");
-  assert.match(first.notice, /twitter283 search failed.*count is ignored/);
+  assert.equal(first.notice, undefined);
   assert.equal(first.next_cursor, "tweetapi:opaque+/=");
-  assert.deepEqual(fallbackCalls[0], ["ai", "Latest", undefined, controller.signal]);
+  assert.deepEqual(tweetApiCalls[0], ["ai", "Latest", undefined, controller.signal]);
   const second = await h.run("x_search", {
     query: "ai",
     type: "latest",
     cursor: first.next_cursor,
   });
-  assert.equal(primaryCalls, 2);
-  assert.match(second.notice, /Continuing/);
-  assert.deepEqual(fallbackCalls[1], ["ai", "Latest", "opaque+/=", undefined]);
+  assert.equal(second.provider, "tweetapi");
+  assert.deepEqual(tweetApiCalls[1], ["ai", "Latest", "opaque+/=", undefined]);
   const raw = await h.tools
     .get("x_search")
     ?.execute("c", { query: "ai", cursor: "tweetapi:opaque" });
   assert.equal(raw.details.provider, "tweetapi");
   assert.equal(raw.details.endpoint, "TweetAPI /tw-v2/search");
+  assert.equal(raw.details.rate_limit_remaining, undefined);
+  assert.deepEqual(tweetApiCalls[2], ["ai", "Top", "opaque", undefined]);
+  assert.equal(h.calls.length, 0);
 });
 
-void test("search fallback failures are actionable and cursors cannot cross providers", async () => {
+void test("TweetAPI failures fall back to twitter283 with actionable, redacted errors", async () => {
   const outage = new XApiError("X API HTTP 500 for /Search.", true, 500);
+  // Without TWEETAPI_KEY, twitter283 serves search directly and failures carry a setup hint.
   await assert.rejects(
     harness({ "/Search": outage }).run("x_search", { query: "ai" }),
     /HTTP 500.*Set TWEETAPI_KEY/
   );
-  const failing: TweetApiClient = {
+  for (const error of [
+    new Error("bug"),
+    new XApiError("HTTP 400", false, 400),
+    new DOMException("aborted", "AbortError"),
+  ]) {
+    await assert.rejects(
+      harness({ "/Search": error }).run("x_search", { query: "ai" }),
+      (e) => e === error
+    );
+  }
+  const failingWith = (error: unknown): TweetApiClient => ({
     search: async () => {
-      throw new TweetApiError("HTTP 429 QUOTA_EXHAUSTED");
+      throw error;
     },
-  };
+  });
+  for (const [error, reason] of [
+    [
+      new TweetApiError("TweetAPI search HTTP 500. Provider-side failure; retry later."),
+      /HTTP 500/,
+    ],
+    [new TweetApiError("TweetAPI search HTTP 429 (QUOTA_EXHAUSTED)."), /QUOTA_EXHAUSTED/],
+    [new DOMException("deadline", "TimeoutError"), /failed or timed out/],
+    [new Error("private-secret"), /failed or timed out/],
+  ] as const) {
+    const h = harness({}, failingWith(error));
+    const data = await h.run("x_search", { query: "ai", type: "latest" });
+    assert.equal(data.provider, "twitter283");
+    assert.match(data.notice, /TweetAPI search failed.*twitter283 fallback/);
+    assert.match(data.notice, reason);
+    assert.doesNotMatch(data.notice, /private-secret/);
+    assert.equal(h.calls.length, 1);
+    assert.equal(h.calls[0]?.query.type, "Latest");
+    assert.ok(data.items.length > 0);
+    assert.ok(data.next_cursor && !data.next_cursor.startsWith("tweetapi:"));
+  }
   await assert.rejects(
-    harness({ "/Search": outage }, failing).run("x_search", { query: "ai" }),
-    /twitter283:.*HTTP 500.*TweetAPI:.*QUOTA_EXHAUSTED/
+    harness(
+      { "/Search": outage },
+      failingWith(new TweetApiError("TweetAPI search HTTP 429 (QUOTA_EXHAUSTED)."))
+    ).run("x_search", { query: "private-query" }),
+    (error) =>
+      error instanceof Error &&
+      /TweetAPI search failed.*QUOTA_EXHAUSTED.*twitter283 fallback also failed.*HTTP 500/.test(
+        error.message
+      ) &&
+      !error.message.includes("private-query")
   );
+  // Input errors are not provider failures.
+  const invalidQuery = new TweetApiError("query must be 1–512 characters", false);
+  const noFallback = harness({}, failingWith(invalidQuery));
+  await assert.rejects(noFallback.run("x_search", { query: "ai" }), (e) => e === invalidQuery);
+  assert.equal(noFallback.calls.length, 0);
+  // TweetAPI cursors never switch providers.
+  const cursorFailure = new TweetApiError("TweetAPI search HTTP 500.");
+  const continuation = harness({}, failingWith(cursorFailure));
+  await assert.rejects(
+    continuation.run("x_search", { query: "ai", cursor: "tweetapi:opaque" }),
+    (e) => e === cursorFailure
+  );
+  assert.equal(continuation.calls.length, 0);
+  await assert.rejects(
+    harness().run("x_search", { query: "ai", cursor: "tweetapi:opaque" }),
+    /Set TWEETAPI_KEY/
+  );
+});
+
+void test("non-post types and twitter283 cursors never use TweetAPI", async () => {
+  const outage = new XApiError("X API HTTP 500 for /Search.", true, 500);
   let calls = 0;
-  const fallback: TweetApiClient = {
+  const tweetApi: TweetApiClient = {
     search: async () => {
       calls++;
       return { items: [] };
     },
   };
   for (const type of ["people", "photos", "videos", "lists", "communities"]) {
+    const ok = harness({}, tweetApi);
+    await ok.run("x_search", { query: "ai", type });
+    assert.equal(ok.calls.length, 1);
     const h = harness(
       { "/Search": outage, "/ListSearch": outage, "/CommunitiesSearchSlice": outage },
-      fallback
+      tweetApi
     );
     await assert.rejects(h.run("x_search", { query: "ai", type }), (error) => error === outage);
     const before = h.calls.length;
@@ -304,19 +362,9 @@ void test("search fallback failures are actionable and cursors cannot cross prov
       cursor: null,
     });
     assert.doesNotMatch(JSON.stringify(invalid), /private-query|private-cursor|private-extra/);
-    assert.equal(h.calls.length, before, "invalid fallback cursors must not reach primary");
+    assert.equal(h.calls.length, before, "invalid TweetAPI cursors must not reach twitter283");
   }
-  for (const error of [
-    new Error("bug"),
-    new XApiError("HTTP 400", false, 400),
-    new DOMException("aborted", "AbortError"),
-  ]) {
-    await assert.rejects(
-      harness({ "/Search": error }, fallback).run("x_search", { query: "ai" }),
-      (e) => e === error
-    );
-  }
-  const h = harness({ "/Search": outage }, fallback);
+  const h = harness({ "/Search": outage }, tweetApi);
   for (const cursor of ["twitter283-cursor", "-1", "/", ".remove", "  opaque+/=  "]) {
     const invalid = await h.runError(
       "x_search",
@@ -332,7 +380,6 @@ void test("search fallback failures are actionable and cursors cannot cross prov
     });
     assert.doesNotMatch(JSON.stringify(invalid), /private-query/);
     assert.equal(h.calls.at(-1)?.query.cursor, cursor);
-    assert.equal(calls, 0, "primary cursors must never cross to the fallback provider");
   }
   const beforeInvalid = h.calls.length;
   for (const cursor of ["tweetapi:", "tweetapi: \t"]) {
@@ -346,50 +393,84 @@ void test("search fallback failures are actionable and cursors cannot cross prov
     h.run("x_search", { query: "ai" }, controller.signal),
     (error) => error === cancelled
   );
-  assert.equal(h.calls.length, beforeInvalid, "invalid/aborted calls must not reach primary");
-  assert.equal(calls, 0);
-  for (const status of [401, 403, 429, 200]) {
-    const data = await harness(
-      { "/Search": new XApiError("failure", status === 200, status) },
-      fallback
-    ).run("x_search", { query: "ai" });
-    assert.equal(data.provider, "tweetapi");
-    assert.equal(data.next_cursor, undefined);
-    assert.match(data.notice, /No results/);
-  }
-  const before = calls;
-  await harness({ "/Search": { instructions: [] } }, fallback).run("x_search", { query: "ai" });
-  await harness({}, fallback).run("x_search", { query: "ai" });
-  assert.equal(calls, before, "empty/successful primary must not fall back");
+  assert.equal(h.calls.length, beforeInvalid, "invalid/aborted calls must not reach twitter283");
+  assert.equal(calls, 0, "TweetAPI is never called for these searches");
 });
 
-void test("first-page searches use fallback until the primary cooldown expires", async (t) => {
-  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
-  const queries: string[] = [];
-  const cooldown = harness(
-    { "/Search": new XApiError("Upstream failure", true, 500) },
+void test("caller cancellation during TweetAPI never falls back or starts a cooldown", async () => {
+  const controller = new AbortController();
+  const reason = new Error("stop");
+  let calls = 0;
+  const h = harness(
+    {},
     {
-      async search(query) {
-        queries.push(query);
+      async search(_query, _type, _cursor, signal) {
+        calls++;
+        if (signal) {
+          controller.abort(reason);
+          throw signal.reason;
+        }
         return { items: [] };
       },
     }
   );
-  await cooldown.run("x_search", { query: "one", cursor: null });
-  await cooldown.run("x_search", { query: "two", cursor: " \t" });
-  assert.equal(cooldown.calls.length, 1, "first-page calls reuse fallback during cooldown");
-  assert.deepEqual(
-    queries,
-    ["one", "two"],
-    "fallback responses, including empty pages, are not cached"
+  await assert.rejects(
+    h.run("x_search", { query: "ai" }, controller.signal),
+    (error) => error === reason
   );
+  assert.equal(h.calls.length, 0);
+  await h.run("x_search", { query: "ai" });
+  assert.equal(calls, 2, "no cooldown after cancellation");
+  assert.equal(h.calls.length, 0);
+});
+
+void test("first-page top/latest use twitter283 until the TweetAPI cooldown expires", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const queries: string[] = [];
+  let failing = true;
+  const cooldown = harness(
+    {},
+    {
+      async search(query) {
+        queries.push(query);
+        if (failing) throw new TweetApiError("TweetAPI search HTTP 500.");
+        return { items: [] };
+      },
+    }
+  );
+  const first = await cooldown.run("x_search", { query: "one", cursor: null });
+  assert.match(first.notice, /TweetAPI search failed/);
+  const second = await cooldown.run("x_search", { query: "two", cursor: " \t" });
+  assert.equal(second.provider, "twitter283");
+  assert.match(second.notice, /cooling down.*retry TweetAPI in 30 seconds/);
+  assert.deepEqual(queries, ["one"], "TweetAPI is skipped during cooldown");
+  assert.equal(cooldown.calls.length, 2, "twitter283 responses are not cached");
+  await cooldown.run("x_search", { query: "other type", type: "latest" });
+  assert.deepEqual(queries, ["one", "other type"], "cooldowns are per search type");
   t.mock.timers.tick(29_999);
   await cooldown.run("x_search", { query: "three" });
-  assert.equal(cooldown.calls.length, 1);
+  assert.deepEqual(queries, ["one", "other type"]);
   t.mock.timers.tick(1);
-  await cooldown.run("x_search", { query: "four" });
-  assert.equal(cooldown.calls.length, 2, "primary is probed when the 30-second cooldown expires");
-  assert.deepEqual(queries, ["one", "two", "three", "four"]);
+  failing = false;
+  const probed = await cooldown.run("x_search", { query: "four" });
+  assert.equal(probed.provider, "tweetapi");
+  assert.deepEqual(queries, ["one", "other type", "four"]);
+  await cooldown.run("x_search", { query: "five" });
+  assert.deepEqual(queries, ["one", "other type", "four", "five"]);
+  assert.equal(cooldown.calls.length, 4);
+  const both = harness(
+    { "/Search": new XApiError("X API HTTP 500 for /Search.", true, 500) },
+    {
+      async search() {
+        throw new TweetApiError("TweetAPI search HTTP 503.");
+      },
+    }
+  );
+  await assert.rejects(both.run("x_search", { query: "a" }), /TweetAPI search failed/);
+  await assert.rejects(
+    both.run("x_search", { query: "b" }),
+    /cooling down.*twitter283 fallback also failed/
+  );
 });
 
 void test("standalone tweets accept an empty cursor and reject continuation before lookup", async () => {

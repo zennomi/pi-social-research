@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+- Serve first-page `top`/`latest` `x_search` directly from TweetAPI when `TWEETAPI_KEY` is
+  set, instead of trying the failing twitter283 `/Search` first. twitter283 becomes the fallback
+  (`provider: "twitter283"` with a notice) after any TweetAPI provider failure, with a 30-second
+  TweetAPI cooldown per type. Query validation errors and cancellation never fall back.
+- TweetAPI requests use a 15-second deadline so the fallback still has time; status reports
+  `TWEETAPI_KEY` as the primary top/latest search provider. Other search types and tools are
+  unchanged on twitter283; `tweetapi:` cursors keep continuing on TweetAPI.
+
 ## [0.1.1]
 
 - Accept omitted, null and blank first-page cursors consistently across X tools; preserve

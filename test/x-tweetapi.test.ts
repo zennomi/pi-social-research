@@ -4,6 +4,7 @@ import {
   createTweetApiClient,
   normalizeTweetApiPage,
   normalizeTweetApiTweet,
+  TweetApiError,
 } from "../src/x/tweetapi.js";
 import { fixture } from "./fixtures/x/load.js";
 
@@ -94,7 +95,11 @@ void test("fixed URL, key header, opaque cursor, no count, and bounded query", a
     1
   );
   for (const query of [" ", "a".repeat(513)])
-    await assert.rejects(client.search(query, "Latest"), /1–512/);
+    await assert.rejects(
+      client.search(query, "Latest"),
+      (error) =>
+        error instanceof TweetApiError && /1–512/.test(error.message) && !error.fallbackable
+    );
   assert.equal(calls, 1);
   await assert.rejects(
     createTweetApiClient({ apiKey: undefined }).search("ai", "Top"),
@@ -156,7 +161,7 @@ void test("safe codes and actionable errors; no bodies or credentials, no 429 re
     });
     assert.equal(calls, 1);
   }
-  for (const status of [400, 401, 403, 500]) {
+  for (const status of [400, 401, 403, 429, 500]) {
     const client = createTweetApiClient({
       apiKey: "secret",
       fetch: async () => new Response("secret", { status }),
@@ -164,7 +169,8 @@ void test("safe codes and actionable errors; no bodies or credentials, no 429 re
     await assert.rejects(
       client.search("ai", "Latest"),
       (error) =>
-        error instanceof Error &&
+        error instanceof TweetApiError &&
+        error.fallbackable &&
         error.message.includes(`HTTP ${status}`) &&
         !error.message.includes("secret")
     );

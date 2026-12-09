@@ -23,17 +23,18 @@ function clientForCurrentKey<T>(
 
 export default function socialResearch(pi: ExtensionAPI): void {
   const primaryKey = () => process.env.RAPIDAPI_KEY;
-  const fallbackKey = () => process.env.TWEETAPI_KEY?.trim();
+  const tweetApiKey = () => process.env.TWEETAPI_KEY?.trim();
   const getClient = clientForCurrentKey(primaryKey, (apiKey) => createXClient({ apiKey }));
-  const getSearchFallback = clientForCurrentKey(fallbackKey, (apiKey) =>
-    apiKey ? createTweetApiClient({ apiKey }) : undefined
+  // Shorter deadline: a TweetAPI failure still leaves time for the twitter283 fallback.
+  const getTweetApi = clientForCurrentKey(tweetApiKey, (apiKey) =>
+    apiKey ? createTweetApiClient({ apiKey, timeoutMs: 15_000 }) : undefined
   );
 
   function status(): string {
     const key = primaryKey()?.trim() ? "set" : "missing";
     const remaining = getClient().rateLimit.remaining;
-    const fallback = fallbackKey() ? "set" : "missing";
-    return `RAPIDAPI_KEY: ${key}\nTWEETAPI_KEY: ${fallback}\nRate limit remaining (twitter283): ${remaining ?? "unknown (no request yet)"}`;
+    const tweetApi = tweetApiKey() ? "set (primary top/latest search)" : "missing";
+    return `RAPIDAPI_KEY: ${key}\nTWEETAPI_KEY: ${tweetApi}\nRate limit remaining (twitter283): ${remaining ?? "unknown (no request yet)"}`;
   }
 
   pi.on("resources_discover", () => ({ skillPaths: [SKILLS_DIR] }));
@@ -52,7 +53,7 @@ export default function socialResearch(pi: ExtensionAPI): void {
       return Promise.resolve();
     },
   });
-  registerXTools(pi, getClient, getSearchFallback);
+  registerXTools(pi, getClient, getTweetApi);
 }
 
 /** Keep stdout clean in print/JSON modes. */

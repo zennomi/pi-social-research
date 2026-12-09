@@ -16,7 +16,8 @@ import {
 import { requestDeadline, retryAfterSeconds, waitForRetry } from "./request.js";
 
 export const TWEETAPI_SEARCH_URL = "https://api.tweetapi.com/tw-v2/search";
-export const TWEETAPI_SETUP_HINT = "Set TWEETAPI_KEY to enable the TweetAPI search fallback.";
+export const TWEETAPI_SETUP_HINT =
+  "Set TWEETAPI_KEY to use TweetAPI as the primary top/latest search provider.";
 export const TWEETAPI_SEARCH_ENDPOINT = `TweetAPI ${new URL(TWEETAPI_SEARCH_URL).pathname}`;
 
 export interface TweetApiPage {
@@ -33,7 +34,11 @@ export interface TweetApiClient {
 }
 
 export class TweetApiError extends Error {
-  constructor(message: string) {
+  /** False for caller input errors, which another provider cannot fix. */
+  constructor(
+    message: string,
+    readonly fallbackable = true
+  ) {
     super(message);
     this.name = "TweetApiError";
   }
@@ -62,10 +67,11 @@ export function createTweetApiClient(options: {
       if (!apiKey) throw new TweetApiError(TWEETAPI_SETUP_HINT);
       if (!query.trim() || Array.from(query).length > 512)
         throw new TweetApiError(
-          "TweetAPI search query must be 1–512 characters; shorten the query."
+          "TweetAPI search query must be 1–512 characters; shorten the query.",
+          false
         );
       if (type !== "Top" && type !== "Latest")
-        throw new TweetApiError("TweetAPI fallback supports only top/latest.");
+        throw new TweetApiError("TweetAPI search supports only top/latest.", false);
       const url = new URL(TWEETAPI_SEARCH_URL);
       url.searchParams.set("query", query);
       url.searchParams.set("type", type);

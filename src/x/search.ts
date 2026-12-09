@@ -29,7 +29,7 @@ export const searchParameters = Type.Object({
       minimum: 1,
       maximum: 50,
       description:
-        "Requested Search page size, default 20. Lists/communities and TweetAPI fallback use the provider's page size (count ignored).",
+        "Requested Search page size, default 20. Lists/communities and TweetAPI top/latest use the provider's page size (count ignored).",
     })
   ),
   cursor,
@@ -37,8 +37,8 @@ export const searchParameters = Type.Object({
 
 type SearchParams = Static<typeof searchParameters> & { cursor?: string };
 type Get = (endpoint: string, query: Query) => Promise<unknown>;
-type FallbackType = "top" | "latest";
-const FALLBACK_CURSOR_PREFIX = "tweetapi:";
+type PostType = "top" | "latest";
+const TWEETAPI_CURSOR_PREFIX = "tweetapi:";
 const SEARCH_COOLDOWN_MS = 30_000;
 const EMPTY_SEARCH_NOTICE =
   "No results on this first page. This may be a real empty result, limited visibility of sensitive accounts or old posts, or provider degradation; it does not prove no posts exist. Broaden the query or use x_user_tweets for a known account.";
@@ -60,72 +60,86 @@ function searchError(
   });
 }
 
-export function createSearch(getFallback?: () => TweetApiClient | undefined) {
-  // At most two deadlines per tool instance; no query/result/error cache or background timer.
-  const retryAt = new Map<FallbackType, number>();
+export function createSearch(getTweetApi?: () => TweetApiClient | undefined) {
+  // TweetAPI cooldown: at most two deadlines per tool instance; no query/result/error cache or timer.
+  const retryAt = new Map<PostType, number>();
 
-  async function fallbackSearch(
+  async function tweetApiSearch(
+    client: TweetApiClient,
     query: string,
-    type: FallbackType,
-    signal: AbortSignal | undefined,
-    cause: { cursor: string } | { failure: XApiError }
+    type: PostType,
+    cursor: string | undefined,
+    signal: AbortSignal | undefined
   ) {
+    const page = await client.search(query, type === "top" ? "Top" : "Latest", cursor, signal);
     signal?.throwIfAborted();
-    const client = getFallback?.();
-    const failure = "failure" in cause ? cause.failure : undefined;
-    if (!client) {
-      if (failure)
-        throw new XApiError(
-          `${failure.message} ${TWEETAPI_SETUP_HINT}`,
-          failure.retryable,
-          failure.status
-        );
-      throw new Error(TWEETAPI_SETUP_HINT);
-    }
-    const primaryMessage = failure ? capText(failure.message, 240) : undefined;
+    return {
+      items: page.items,
+      ...compact({
+        next_cursor: page.next_cursor ? `${TWEETAPI_CURSOR_PREFIX}${page.next_cursor}` : undefined,
+      }),
+      provider: "tweetapi",
+    };
+  }
+
+  async function twitter283Search(p: SearchParams, query: string, get: Get) {
+    const type = p.type ?? "top";
+    const raw = await get("/Search", {
+      q: query,
+      type: type[0]?.toUpperCase() + type.slice(1),
+      count: p.count ?? 20,
+      cursor: p.cursor,
+    });
+    const page = extractTimeline(raw, true);
+    return {
+      items: type === "people" ? page.users : page.tweets,
+      ...compact({ next_cursor: page.next_cursor }),
+    };
+  }
+
+  /** twitter283 as the fallback after a TweetAPI failure or during the TweetAPI cooldown. */
+  async function twitter283Fallback(
+    p: SearchParams,
+    query: string,
+    get: Get,
+    signal: AbortSignal | undefined,
+    reason: string
+  ) {
     try {
-      const page = await client.search(
-        query,
-        type === "top" ? "Top" : "Latest",
-        "cursor" in cause ? cause.cursor : undefined,
-        signal
-      );
+      const page = await twitter283Search(p, query, get);
       signal?.throwIfAborted();
       return {
-        items: page.items,
-        ...compact({
-          next_cursor: page.next_cursor
-            ? `${FALLBACK_CURSOR_PREFIX}${page.next_cursor}`
-            : undefined,
-        }),
-        provider: "tweetapi",
-        notice: `${failure ? `twitter283 search failed (${primaryMessage}); results from TweetAPI fallback.` : "Continuing TweetAPI fallback search."} count is ignored (provider page ≈20).`,
+        ...page,
+        provider: "twitter283",
+        notice: `${reason}; results from twitter283 fallback.`,
       };
     } catch (error) {
       signal?.throwIfAborted();
-      if (!failure) throw error;
-      const reason =
-        error instanceof TweetApiError ? error.message : "TweetAPI request failed or timed out.";
-      throw new Error(`twitter283: ${primaryMessage} TweetAPI: ${reason}`);
+      const message = error instanceof Error ? error.message : "request failed.";
+      throw new Error(`${reason}; twitter283 fallback also failed: ${capText(message, 240)}`);
     }
   }
 
   async function getPage(p: SearchParams, get: Get, signal?: AbortSignal) {
     const query = p.query.trim();
     const type = p.type ?? "top";
-    const fallbackType = type === "top" || type === "latest" ? type : undefined;
+    const postType = type === "top" || type === "latest" ? type : undefined;
     if (!query)
       throw searchError(type, "INVALID_QUERY", "query", "Search query must not be blank.");
-    if (p.cursor?.startsWith(FALLBACK_CURSOR_PREFIX)) {
-      const token = p.cursor.slice(FALLBACK_CURSOR_PREFIX.length);
-      if (!fallbackType || !token.trim())
+    if (p.cursor?.startsWith(TWEETAPI_CURSOR_PREFIX)) {
+      const token = p.cursor.slice(TWEETAPI_CURSOR_PREFIX.length);
+      if (!postType || !token.trim())
         throw searchError(
           type,
           "INVALID_CURSOR",
           "cursor",
           "TweetAPI cursors require the same top/latest search and a non-empty cursor."
         );
-      return fallbackSearch(query, fallbackType, signal, { cursor: token });
+      signal?.throwIfAborted();
+      const client = getTweetApi?.();
+      if (!client) throw new Error(TWEETAPI_SETUP_HINT);
+      // A TweetAPI cursor has no meaning to twitter283: continuation never switches providers.
+      return tweetApiSearch(client, query, postType, token, signal);
     }
     if (type === "lists") {
       const raw = await get("/ListSearch", { q: query, cursor: p.cursor });
@@ -142,38 +156,51 @@ export function createSearch(getFallback?: () => TweetApiClient | undefined) {
         ...compact({ next_cursor: at(slice, "slice_info", "next_cursor") }),
       };
     }
-    if (fallbackType && !p.cursor) {
-      const deadline = retryAt.get(fallbackType) ?? 0;
-      if (deadline > Date.now()) {
-        const failure = new XApiError(
-          `twitter283 search is cooling down after an upstream failure; retry primary in ${Math.ceil((deadline - Date.now()) / 1000)} seconds.`,
-          true
+    const client = postType && !p.cursor ? getTweetApi?.() : undefined;
+    if (postType && client) {
+      const deadline = retryAt.get(postType) ?? 0;
+      if (deadline > Date.now())
+        return twitter283Fallback(
+          p,
+          query,
+          get,
+          signal,
+          `TweetAPI search is cooling down after a failure; retry TweetAPI in ${Math.ceil((deadline - Date.now()) / 1000)} seconds`
         );
-        return fallbackSearch(query, fallbackType, signal, { failure });
+      retryAt.delete(postType);
+      try {
+        return await tweetApiSearch(client, query, postType, undefined, signal);
+      } catch (error) {
+        // Caller cancellation must never trigger provider fallback or poison provider health.
+        signal?.throwIfAborted();
+        if (error instanceof TweetApiError && !error.fallbackable) throw error;
+        retryAt.set(postType, Date.now() + SEARCH_COOLDOWN_MS);
+        const reason =
+          error instanceof TweetApiError
+            ? capText(error.message, 240)
+            : "TweetAPI request failed or timed out.";
+        return twitter283Fallback(
+          p,
+          query,
+          get,
+          signal,
+          `TweetAPI search failed (${reason.replace(/\.$/, "")})`
+        );
       }
-      retryAt.delete(fallbackType);
     }
-    let raw: unknown;
     try {
-      raw = await get("/Search", {
-        q: query,
-        type: type[0]?.toUpperCase() + type.slice(1),
-        count: p.count ?? 20,
-        cursor: p.cursor,
-      });
+      const page = await twitter283Search(p, query, get);
       signal?.throwIfAborted();
-      if (fallbackType) retryAt.delete(fallbackType);
+      return page;
     } catch (error) {
       signal?.throwIfAborted();
       if (
         !(error instanceof XApiError) ||
-        !fallbackType ||
+        !postType ||
         (!error.retryable && error.status !== 401 && error.status !== 403 && error.status !== 429)
       )
         throw error;
-      if (error.retryable || error.status === 429)
-        retryAt.set(fallbackType, Date.now() + SEARCH_COOLDOWN_MS);
-      // A primary-provider cursor has no meaning to TweetAPI. Never silently restart page 1.
+      // A twitter283 cursor has no meaning to TweetAPI. Never silently restart page 1.
       if (p.cursor)
         throw searchError(
           type,
@@ -181,13 +208,8 @@ export function createSearch(getFallback?: () => TweetApiClient | undefined) {
           "cursor",
           "twitter283 search failed. Cannot switch providers with a twitter283 cursor."
         );
-      return fallbackSearch(query, fallbackType, signal, { failure: error });
+      throw new XApiError(`${error.message} ${TWEETAPI_SETUP_HINT}`, error.retryable, error.status);
     }
-    const page = extractTimeline(raw, true);
-    return {
-      items: type === "people" ? page.users : page.tweets,
-      ...compact({ next_cursor: page.next_cursor }),
-    };
   }
 
   return async (params: SearchParams, get: Get, signal?: AbortSignal) => {

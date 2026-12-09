@@ -1,10 +1,12 @@
 // Explicit, opt-in quota-consuming check. Never print credentials or provider payloads.
 import assert from "node:assert/strict";
-import { createXClient, XApiError } from "../src/x/client.ts";
+import { createXClient } from "../src/x/client.ts";
 import { registerXTools } from "../src/x/tools.ts";
-import { createTweetApiClient } from "../src/x/tweetapi.ts";
+import { createTweetApiClient, TweetApiError } from "../src/x/tweetapi.ts";
 
-if (!process.env.RAPIDAPI_KEY?.trim()) throw new Error("Set RAPIDAPI_KEY to run this live check.");
+const hasRapidApi = Boolean(process.env.RAPIDAPI_KEY?.trim());
+if (!hasRapidApi && !process.env.TWEETAPI_KEY?.trim())
+  throw new Error("Set RAPIDAPI_KEY and/or TWEETAPI_KEY to run this live check.");
 const client = createXClient({ apiKey: process.env.RAPIDAPI_KEY });
 let rawBytes = 0;
 const tracked = {
@@ -16,9 +18,10 @@ const tracked = {
     return raw;
   },
 };
-const fallback = process.env.TWEETAPI_KEY?.trim()
+const tweetApi = process.env.TWEETAPI_KEY?.trim()
   ? createTweetApiClient({
       apiKey: process.env.TWEETAPI_KEY,
+      timeoutMs: 15_000,
       async fetch(input, init) {
         const response = await fetch(input, init);
         if (response.ok) rawBytes += (await response.clone().arrayBuffer()).byteLength;
@@ -26,18 +29,18 @@ const fallback = process.env.TWEETAPI_KEY?.trim()
       },
     })
   : undefined;
-function toolsFor(primary) {
+function toolsFor(primary, search = tweetApi) {
   const tools = new Map();
   registerXTools(
     { registerTool: (tool) => tools.set(tool.name, tool) },
     () => primary,
-    () => fallback
+    () => search
   );
   return tools;
 }
 const tools = toolsFor(tracked);
 const cases = [
-  ["x_search", { query: '"Claude Code" min_faves:100', type: "latest", count: 10 }],
+  ["x_search", { query: "claude", type: "people", count: 10 }],
   ["x_get_tweet", { tweet: "1768778186186195177" }],
   ["x_get_tweet", { tweet: "1435259982786740233", include: "none" }],
   ["x_get_article", { tweet: "1905545699552375179" }],
@@ -63,7 +66,7 @@ async function check(name, params, registry = tools, expectedProvider) {
     const modelBytes = Buffer.byteLength(result.content[0].text);
     assert.ok(data && typeof data === "object", name);
     assert.ok(modelBytes < 52_000, `${name} model-facing output is oversized`);
-    // Empty fallback pages include diagnostic notices and can exceed the raw empty envelope.
+    // Empty search pages include diagnostic notices and can exceed the raw empty envelope.
     if (!Array.isArray(data.items) || data.items.length > 0)
       assert.ok(normalizedBytes < rawBytes, `${name} didn't slim the provider response`);
     if (Array.isArray(data.items) && !params.cursor)
@@ -76,7 +79,8 @@ async function check(name, params, registry = tools, expectedProvider) {
     if (expectedProvider) {
       assert.equal(data.provider, expectedProvider);
       assert.equal(result.details.provider, expectedProvider);
-      if (data.next_cursor) assert.ok(data.next_cursor.startsWith("tweetapi:"));
+      if (data.next_cursor)
+        assert.equal(data.next_cursor.startsWith("tweetapi:"), expectedProvider === "tweetapi");
     }
     if (!result.details.full_output_path)
       assert.deepEqual(JSON.parse(result.content[0].text), data);
@@ -91,23 +95,29 @@ async function check(name, params, registry = tools, expectedProvider) {
     return undefined;
   }
 }
-for (const [name, params] of cases) await check(name, params);
-if (fallback) {
-  console.log("TweetAPI live fallback checks (simulated primary outage):");
-  const outage = toolsFor({
-    ...tracked,
-    async get() {
-      throw new XApiError("Simulated twitter283 HTTP 503.", true, 503);
-    },
-  });
+if (hasRapidApi) for (const [name, params] of cases) await check(name, params);
+else console.log("twitter283 live checks skipped: RAPIDAPI_KEY not set.");
+const searchCase = { query: '"Claude Code" min_faves:100', count: 10 };
+if (tweetApi) {
+  console.log("TweetAPI live top/latest search checks (primary provider):");
   for (const type of ["latest", "top"]) {
-    const params = { query: "from:AnthropicAI", type };
-    const first = await check("x_search", params, outage, "tweetapi");
+    const params = { ...searchCase, type };
+    const first = await check("x_search", params, tools, "tweetapi");
     if (type === "latest" && first?.next_cursor)
-      await check("x_search", { ...params, cursor: first.next_cursor }, outage, "tweetapi");
+      await check("x_search", { ...params, cursor: first.next_cursor }, tools, "tweetapi");
+  }
+  if (hasRapidApi) {
+    console.log("twitter283 live fallback check (simulated TweetAPI outage):");
+    const outage = toolsFor(tracked, {
+      async search() {
+        throw new TweetApiError("Simulated TweetAPI HTTP 503.");
+      },
+    });
+    await check("x_search", { ...searchCase, type: "latest" }, outage, "twitter283");
   }
 } else {
-  console.log("TweetAPI live fallback checks skipped: TWEETAPI_KEY not set.");
+  console.log("TweetAPI live checks skipped: TWEETAPI_KEY not set; searching twitter283 directly.");
+  if (hasRapidApi) await check("x_search", { ...searchCase, type: "latest" });
 }
 console.log(
   `${checks - failures}/${checks} live checks passed; twitter283 remaining=${client.rateLimit.remaining ?? "unknown"}`
